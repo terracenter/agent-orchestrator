@@ -473,6 +473,10 @@ enum Commands {
         timestamp: Option<u64>,
         #[arg(long)]
         source_evidence: String,
+        #[arg(long, default_value = "")]
+        handoff_id: String,
+        #[arg(long, default_value = "")]
+        effort: String,
         #[arg(long)]
         db_path: Option<String>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
@@ -488,6 +492,10 @@ enum Commands {
         status: Option<String>,
         #[arg(long)]
         agent_id: Option<String>,
+        #[arg(long)]
+        handoff_id: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
         #[arg(long)]
         db_path: Option<String>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
@@ -1272,6 +1280,8 @@ async fn run_command(command: Commands) -> Result<()> {
             next_action,
             timestamp,
             source_evidence,
+            handoff_id,
+            effort,
             db_path,
             format,
         } => {
@@ -1289,6 +1299,8 @@ async fn run_command(command: Commands) -> Result<()> {
                 next_action,
                 timestamp,
                 source_evidence,
+                handoff_id,
+                effort,
             })?;
             print_json(format, &record)
         }
@@ -1297,6 +1309,8 @@ async fn run_command(command: Commands) -> Result<()> {
             active_issue,
             status,
             agent_id,
+            handoff_id,
+            effort,
             db_path,
             format,
         } => {
@@ -1306,6 +1320,8 @@ async fn run_command(command: Commands) -> Result<()> {
                 active_issue,
                 status,
                 agent_id,
+                handoff_id,
+                effort,
             })?;
             print_json(format, &records)
         }
@@ -1711,6 +1727,8 @@ fn persist_delegate_coordination(
         next_action,
         timestamp: Some(receipt.started_at_unix),
         source_evidence: format!("delegate_receipts:{}", receipt.correlation_id),
+        handoff_id: "".to_string(),
+        effort: "".to_string(),
     };
     let store = state::open(db_path.map(std::path::Path::new))?;
     store.upsert_coordination(&input)?;
