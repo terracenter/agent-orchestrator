@@ -78,6 +78,10 @@ pub struct CoordinationRecord {
     pub next_action: String,
     pub timestamp: u64,
     pub source_evidence: String,
+    #[serde(default)]
+    pub handoff_id: String,
+    #[serde(default)]
+    pub effort: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -94,6 +98,10 @@ pub struct CoordinationInput {
     pub next_action: String,
     pub timestamp: Option<u64>,
     pub source_evidence: String,
+    #[serde(default)]
+    pub handoff_id: String,
+    #[serde(default)]
+    pub effort: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -102,6 +110,8 @@ pub struct CoordinationFilter {
     pub active_issue: Option<String>,
     pub status: Option<String>,
     pub agent_id: Option<String>,
+    pub handoff_id: Option<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,6 +479,7 @@ impl StateStore {
                 context: "apply migration 6 (coordination_memory)",
                 source,
             })?;
+        self.ensure_coordination_columns()?;
         self.conn
             .execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at_unix) VALUES (6, strftime('%s','now'))",
@@ -515,6 +526,33 @@ impl StateStore {
                 context: "add receipts receipt_hash column",
                 source,
             })?;
+        Ok(())
+    }
+
+    /// Agrega `handoff_id` y `effort` a `coordination_events` y
+    /// `coordination_memory` cuando la tabla fue creada por una version
+    /// anterior que no las tiene. Es idempotente: si las columnas ya existen,
+    /// no hace nada. Corre al abrir la base (dentro de `migrate`) para que
+    /// una base creada por la version anterior siga funcionando y los
+    /// registros previos se lean con los campos en `""`.
+    fn ensure_coordination_columns(&self) -> Result<()> {
+        for (table, column) in [
+            ("coordination_events", "handoff_id"),
+            ("coordination_events", "effort"),
+            ("coordination_memory", "handoff_id"),
+            ("coordination_memory", "effort"),
+        ] {
+            if self.table_has_column(table, column)? {
+                continue;
+            }
+            let sql = format!("ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''");
+            self.conn
+                .execute(&sql, [])
+                .map_err(|source| StoreError::Sqlite {
+                    context: "add coordination columns",
+                    source,
+                })?;
+        }
         Ok(())
     }
 
@@ -569,25 +607,26 @@ impl StateStore {
         })?;
         self.conn.execute(
             "INSERT OR IGNORE INTO coordination_events(project, active_issue, active_pr, branch, agent_id,
-             model_id, runtime, receipt, status, next_action, timestamp, source_evidence)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             model_id, runtime, receipt, status, next_action, timestamp, source_evidence, handoff_id, effort)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![input.project, input.active_issue, input.active_pr, input.branch, input.agent_id,
                 input.model_id, input.runtime, input.receipt, input.status, input.next_action,
-                timestamp_i64, input.source_evidence],
+                timestamp_i64, input.source_evidence, input.handoff_id, input.effort],
         ).map_err(|source| StoreError::Sqlite { context: "append coordination event", source })?;
         self.conn.execute(
             "INSERT INTO coordination_memory(project, active_issue, active_pr, branch, agent_id, model_id,
-             runtime, receipt, status, next_action, timestamp, source_evidence)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             runtime, receipt, status, next_action, timestamp, source_evidence, handoff_id, effort)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(project, active_issue) DO UPDATE SET active_pr=excluded.active_pr,
              branch=excluded.branch, agent_id=excluded.agent_id, model_id=excluded.model_id,
              runtime=excluded.runtime, receipt=excluded.receipt, status=excluded.status,
              next_action=excluded.next_action, timestamp=excluded.timestamp,
-             source_evidence=excluded.source_evidence
+             source_evidence=excluded.source_evidence, handoff_id=excluded.handoff_id,
+             effort=excluded.effort
              WHERE excluded.timestamp >= coordination_memory.timestamp",
             params![input.project, input.active_issue, input.active_pr, input.branch, input.agent_id,
                 input.model_id, input.runtime, input.receipt, input.status, input.next_action,
-                timestamp_i64, input.source_evidence],
+                timestamp_i64, input.source_evidence, input.handoff_id, input.effort],
         ).map_err(|source| StoreError::Sqlite { context: "upsert coordination memory", source })?;
         Ok(CoordinationRecord {
             project: input.project.clone(),
@@ -602,6 +641,8 @@ impl StateStore {
             next_action: input.next_action.clone(),
             timestamp,
             source_evidence: input.source_evidence.clone(),
+            handoff_id: input.handoff_id.clone(),
+            effort: input.effort.clone(),
         })
     }
 
@@ -614,9 +655,10 @@ impl StateStore {
         }
         let mut stmt = self.conn.prepare(
             "SELECT project, active_issue, active_pr, branch, agent_id, model_id, runtime, receipt,
-             status, next_action, timestamp, source_evidence FROM coordination_memory
+             status, next_action, timestamp, source_evidence, handoff_id, effort FROM coordination_memory
              WHERE (?1 IS NULL OR project = ?1) AND (?2 IS NULL OR active_issue = ?2)
              AND (?3 IS NULL OR status = ?3) AND (?4 IS NULL OR agent_id = ?4)
+             AND (?5 IS NULL OR handoff_id = ?5) AND (?6 IS NULL OR effort = ?6)
              ORDER BY timestamp DESC, project, active_issue"
         ).map_err(|source| StoreError::Sqlite { context: "prepare coordination query", source })?;
         let rows = stmt
@@ -625,7 +667,9 @@ impl StateStore {
                     filter.project,
                     filter.active_issue,
                     filter.status,
-                    filter.agent_id
+                    filter.agent_id,
+                    filter.handoff_id,
+                    filter.effort
                 ],
                 |row| {
                     let timestamp_i64: i64 = row.get(10)?;
@@ -649,6 +693,8 @@ impl StateStore {
                         next_action: row.get(9)?,
                         timestamp,
                         source_evidence: row.get(11)?,
+                        handoff_id: row.get(12)?,
+                        effort: row.get(13)?,
                     })
                 },
             )
@@ -669,9 +715,9 @@ impl StateStore {
                 "BEGIN IMMEDIATE;
              DELETE FROM coordination_memory;
              INSERT INTO coordination_memory(project, active_issue, active_pr, branch, agent_id,
-                 model_id, runtime, receipt, status, next_action, timestamp, source_evidence)
+                 model_id, runtime, receipt, status, next_action, timestamp, source_evidence, handoff_id, effort)
              SELECT e.project, e.active_issue, e.active_pr, e.branch, e.agent_id, e.model_id,
-                 e.runtime, e.receipt, e.status, e.next_action, e.timestamp, e.source_evidence
+                 e.runtime, e.receipt, e.status, e.next_action, e.timestamp, e.source_evidence, e.handoff_id, e.effort
              FROM coordination_events e
              WHERE e.id = (SELECT e2.id FROM coordination_events e2
                  WHERE e2.project = e.project AND e2.active_issue = e.active_issue
@@ -801,7 +847,9 @@ impl StateStore {
         cert: &crate::certify::Certificate,
     ) -> Result<StoredCertification> {
         let created_at_i64 = i64::try_from(cert.created_at_unix).map_err(|_| {
-            StoreError::Config("certificate created_at_unix exceeds SQLite INTEGER range".to_string())
+            StoreError::Config(
+                "certificate created_at_unix exceeds SQLite INTEGER range".to_string(),
+            )
         })?;
         let status = serde_json::to_value(&cert.status)
             .ok()
@@ -890,17 +938,28 @@ impl StateStore {
         model_id: &str,
         task_kind: &str,
     ) -> Result<Option<crate::certify::CertificateStatus>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT status, secrets_read FROM receipts
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT status, secrets_read FROM receipts
              WHERE agent_id = ?1 AND model_id = ?2 AND task_kind = ?3
              ORDER BY created_at_unix DESC LIMIT 10",
-        ).map_err(|source| StoreError::Sqlite { context: "prepare evaluate capability", source })?;
+            )
+            .map_err(|source| StoreError::Sqlite {
+                context: "prepare evaluate capability",
+                source,
+            })?;
 
-        let rows = stmt.query_map(params![agent_id, model_id, task_kind], |row| {
-            let status: String = row.get(0)?;
-            let secrets_read: i64 = row.get(1)?;
-            Ok((status, secrets_read != 0))
-        }).map_err(|source| StoreError::Sqlite { context: "query evaluate capability", source })?;
+        let rows = stmt
+            .query_map(params![agent_id, model_id, task_kind], |row| {
+                let status: String = row.get(0)?;
+                let secrets_read: i64 = row.get(1)?;
+                Ok((status, secrets_read != 0))
+            })
+            .map_err(|source| StoreError::Sqlite {
+                context: "query evaluate capability",
+                source,
+            })?;
 
         let mut total = 0;
         let mut successes = 0;
@@ -908,7 +967,10 @@ impl StateStore {
         let mut recent_broken = false;
 
         for (idx, r) in rows.enumerate() {
-            let (status, secrets) = r.map_err(|source| StoreError::Sqlite { context: "read capability row", source })?;
+            let (status, secrets) = r.map_err(|source| StoreError::Sqlite {
+                context: "read capability row",
+                source,
+            })?;
             total += 1;
             if status == "succeeded" && !secrets {
                 successes += 1;
@@ -1701,10 +1763,12 @@ impl StateStore {
         let reported_at_i64 = i64::try_from(reported_at_unix).map_err(|_| {
             StoreError::Config("reported_at_unix exceeds SQLite INTEGER range".to_string())
         })?;
-        let task_kinds_json = serde_json::to_string(&input.recommended_task_kinds)
-            .map_err(|source| StoreError::Serialization {
-                context: "serialize recommended_task_kinds",
-                source,
+        let task_kinds_json =
+            serde_json::to_string(&input.recommended_task_kinds).map_err(|source| {
+                StoreError::Serialization {
+                    context: "serialize recommended_task_kinds",
+                    source,
+                }
             })?;
         let metadata_json = input.metadata_json.as_deref().unwrap_or("{}");
 
@@ -1749,8 +1813,8 @@ impl StateStore {
         &self,
         report: &crate::models::AgentSelfReport,
     ) -> Result<Vec<AgentSelfReportRecord>> {
-        let reported_at_unix = crate::models::parse_iso8601_to_unix(&report.reported_at)
-            .unwrap_or_else(now_unix);
+        let reported_at_unix =
+            crate::models::parse_iso8601_to_unix(&report.reported_at).unwrap_or_else(now_unix);
         let mut records = Vec::new();
         for m in &report.models {
             let input = AgentSelfReportInput {
@@ -1762,11 +1826,14 @@ impl StateStore {
                 recommended_task_kinds: m.recommended_task_kinds.clone(),
                 notes: m.notes.clone(),
                 reported_at_unix: Some(reported_at_unix),
-                metadata_json: Some(serde_json::json!({
-                    "schema_version": report.schema_version,
-                    "reported_at": report.reported_at,
-                    "secrets_read": false
-                }).to_string()),
+                metadata_json: Some(
+                    serde_json::json!({
+                        "schema_version": report.schema_version,
+                        "reported_at": report.reported_at,
+                        "secrets_read": false
+                    })
+                    .to_string(),
+                ),
             };
             let rec = self.insert_agent_self_report(&input)?;
             records.push(rec);
@@ -1779,7 +1846,8 @@ impl StateStore {
                 "notes": m.notes,
                 "reported_at": report.reported_at,
                 "secrets_read": false
-            }).to_string();
+            })
+            .to_string();
 
             let task_kinds = if m.recommended_task_kinds.is_empty() {
                 vec!["general".to_string()]
@@ -1854,8 +1922,8 @@ impl StateStore {
             let reported_at_i64: i64 = row.get(8)?;
             let metadata_json: String = row.get(9)?;
 
-            let recommended_task_kinds: Vec<String> = serde_json::from_str(&task_kinds_json)
-                .unwrap_or_default();
+            let recommended_task_kinds: Vec<String> =
+                serde_json::from_str(&task_kinds_json).unwrap_or_default();
 
             let reported_at_unix = u64::try_from(reported_at_i64).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
@@ -2437,6 +2505,8 @@ CREATE TABLE IF NOT EXISTS coordination_events (
     next_action TEXT NOT NULL,
     timestamp INTEGER NOT NULL,
     source_evidence TEXT NOT NULL,
+    handoff_id TEXT NOT NULL DEFAULT '',
+    effort TEXT NOT NULL DEFAULT '',
     UNIQUE(project, active_issue, timestamp, source_evidence, status)
 );
 CREATE TABLE IF NOT EXISTS coordination_memory (
@@ -2452,6 +2522,8 @@ CREATE TABLE IF NOT EXISTS coordination_memory (
     next_action TEXT NOT NULL,
     timestamp INTEGER NOT NULL,
     source_evidence TEXT NOT NULL,
+    handoff_id TEXT NOT NULL DEFAULT '',
+    effort TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (project, active_issue)
 );
 CREATE INDEX IF NOT EXISTS idx_coordination_events_project_issue ON coordination_events(project, active_issue, timestamp DESC);
@@ -3400,5 +3472,321 @@ mod tests {
             .list_empirical_history(&EmpiricalHistoryFilter::default())
             .expect("list history 2");
         assert_eq!(history2.len(), 2); // Count remains 2
+    }
+
+    #[test]
+    fn test_coordination_guarda_y_lee_handoff_id_y_effort() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.sqlite");
+        let store = open(Some(&path)).expect("open state");
+
+        let input = CoordinationInput {
+            project: "agent-orchestrator".to_string(),
+            active_issue: "279".to_string(),
+            active_pr: "".to_string(),
+            branch: "dev-ca2-coord-campos".to_string(),
+            agent_id: "hermes".to_string(),
+            model_id: "nemotron".to_string(),
+            runtime: "orq-agent".to_string(),
+            receipt: "receipt-279".to_string(),
+            status: "running".to_string(),
+            next_action: "correr pruebas".to_string(),
+            timestamp: Some(1700000000),
+            source_evidence: "issue:279".to_string(),
+            handoff_id: "H1".to_string(),
+            effort: "high".to_string(),
+        };
+        let stored = store
+            .upsert_coordination(&input)
+            .expect("upsert coordination");
+        assert_eq!(stored.handoff_id, "H1");
+        assert_eq!(stored.effort, "high");
+
+        let found = store
+            .list_coordination(&CoordinationFilter {
+                project: Some("agent-orchestrator".to_string()),
+                ..Default::default()
+            })
+            .expect("list coordination");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].handoff_id, "H1");
+        assert_eq!(found[0].effort, "high");
+    }
+
+    #[test]
+    fn test_coordination_input_deserializa_json_sin_campos_nuevos() {
+        let json = r#"{
+            "project": "agent-orchestrator",
+            "active_issue": "279",
+            "active_pr": "",
+            "branch": "dev-ca2-coord-campos",
+            "agent_id": "hermes",
+            "model_id": "nemotron",
+            "runtime": "orq-agent",
+            "receipt": "receipt-279",
+            "status": "running",
+            "next_action": "correr pruebas",
+            "source_evidence": "issue:279"
+        }"#;
+        let input: CoordinationInput = serde_json::from_str(json).expect("deserializa JSON viejo");
+        assert_eq!(input.handoff_id, "");
+        assert_eq!(input.effort, "");
+    }
+
+    #[test]
+    fn test_coordination_campos_nuevos_vacios_por_defecto() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.sqlite");
+        let store = open(Some(&path)).expect("open state");
+
+        let input = CoordinationInput {
+            project: "agent-orchestrator".to_string(),
+            active_issue: "280".to_string(),
+            active_pr: "".to_string(),
+            branch: "dev-280".to_string(),
+            agent_id: "hermes".to_string(),
+            model_id: "nemotron".to_string(),
+            runtime: "orq-agent".to_string(),
+            receipt: "receipt-280".to_string(),
+            status: "queued".to_string(),
+            next_action: "planear".to_string(),
+            timestamp: None,
+            source_evidence: "handoff:2026-12-12-orq-ca2".to_string(),
+            handoff_id: "".to_string(),
+            effort: "".to_string(),
+        };
+        let stored = store
+            .upsert_coordination(&input)
+            .expect("upsert coordination");
+        assert_eq!(stored.handoff_id, "");
+        assert_eq!(stored.effort, "");
+
+        let found = store
+            .list_coordination(&CoordinationFilter {
+                active_issue: Some("280".to_string()),
+                ..Default::default()
+            })
+            .expect("list coordination");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].handoff_id, "");
+        assert_eq!(found[0].effort, "");
+    }
+
+    #[test]
+    fn test_coordination_filtra_por_handoff_id_y_effort() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.sqlite");
+        let store = open(Some(&path)).expect("open state");
+
+        for (issue, handoff_id, effort) in [("1", "H1", "high"), ("2", "H2", "medium")] {
+            store
+                .upsert_coordination(&CoordinationInput {
+                    project: "agent-orchestrator".to_string(),
+                    active_issue: issue.to_string(),
+                    active_pr: "".to_string(),
+                    branch: "dev".to_string(),
+                    agent_id: "hermes".to_string(),
+                    model_id: "model".to_string(),
+                    runtime: "orq-agent".to_string(),
+                    receipt: format!("receipt-{issue}"),
+                    status: "succeeded".to_string(),
+                    next_action: "siguiente".to_string(),
+                    timestamp: None,
+                    source_evidence: "issue:1".to_string(),
+                    handoff_id: handoff_id.to_string(),
+                    effort: effort.to_string(),
+                })
+                .expect("upsert coordination");
+        }
+
+        let por_handoff = store
+            .list_coordination(&CoordinationFilter {
+                handoff_id: Some("H1".to_string()),
+                ..Default::default()
+            })
+            .expect("filtrar por handoff_id");
+        assert_eq!(por_handoff.len(), 1);
+        assert_eq!(por_handoff[0].active_issue, "1");
+        assert_eq!(por_handoff[0].effort, "high");
+
+        let por_ambos = store
+            .list_coordination(&CoordinationFilter {
+                handoff_id: Some("H2".to_string()),
+                effort: Some("medium".to_string()),
+                ..Default::default()
+            })
+            .expect("filtrar por handoff_id y effort");
+        assert_eq!(por_ambos.len(), 1);
+        assert_eq!(por_ambos[0].active_issue, "2");
+
+        let sin_coincidencia = store
+            .list_coordination(&CoordinationFilter {
+                handoff_id: Some("inesistente".to_string()),
+                ..Default::default()
+            })
+            .expect("filtrar sin coincidencia");
+        assert!(sin_coincidencia.is_empty());
+    }
+
+    #[test]
+    fn test_coordination_on_conflict_conserva_campos_del_ultimo_evento() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.sqlite");
+        let store = open(Some(&path)).expect("open state");
+
+        let primero = CoordinationInput {
+            project: "agent-orchestrator".to_string(),
+            active_issue: "281".to_string(),
+            active_pr: "".to_string(),
+            branch: "dev".to_string(),
+            agent_id: "hermes".to_string(),
+            model_id: "model".to_string(),
+            runtime: "orq-agent".to_string(),
+            receipt: "receipt-281-a".to_string(),
+            status: "running".to_string(),
+            next_action: "primero".to_string(),
+            timestamp: Some(1000),
+            source_evidence: "issue:281".to_string(),
+            handoff_id: "H1".to_string(),
+            effort: "low".to_string(),
+        };
+        let segundo = CoordinationInput {
+            receipt: "receipt-281-b".to_string(),
+            next_action: "segundo".to_string(),
+            timestamp: Some(2000),
+            handoff_id: "H2".to_string(),
+            effort: "high".to_string(),
+            ..primero.clone()
+        };
+        store
+            .upsert_coordination(&primero)
+            .expect("primera version");
+        store
+            .upsert_coordination(&segundo)
+            .expect("segunda version");
+
+        let found = store
+            .list_coordination(&CoordinationFilter {
+                active_issue: Some("281".to_string()),
+                ..Default::default()
+            })
+            .expect("list coordination");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].handoff_id, "H2");
+        assert_eq!(found[0].effort, "high");
+        assert_eq!(found[0].next_action, "segundo");
+    }
+
+    #[test]
+    fn test_coordination_migracion_agrega_columnas_a_base_creada_con_version_anterior() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("v6_state.sqlite");
+
+        // 1. Base construida con el esquema V6: tablas de coordinacion sin
+        //    handoff_id ni effort, y ya versionada como 6.
+        {
+            let raw_conn = rusqlite::Connection::open(&path).expect("open raw sqlite");
+            raw_conn
+                .execute_batch(
+                    r#"
+                    CREATE TABLE schema_migrations (
+                        version INTEGER PRIMARY KEY,
+                        applied_at_unix INTEGER NOT NULL
+                    );
+                    CREATE TABLE coordination_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        project TEXT NOT NULL,
+                        active_issue TEXT NOT NULL,
+                        active_pr TEXT NOT NULL DEFAULT '',
+                        branch TEXT NOT NULL,
+                        agent_id TEXT NOT NULL,
+                        model_id TEXT NOT NULL,
+                        runtime TEXT NOT NULL,
+                        receipt TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK(status IN ('queued','running','failed','succeeded')),
+                        next_action TEXT NOT NULL,
+                        timestamp INTEGER NOT NULL,
+                        source_evidence TEXT NOT NULL,
+                        UNIQUE(project, active_issue, timestamp, source_evidence, status)
+                    );
+                    CREATE TABLE coordination_memory (
+                        project TEXT NOT NULL,
+                        active_issue TEXT NOT NULL,
+                        active_pr TEXT NOT NULL DEFAULT '',
+                        branch TEXT NOT NULL,
+                        agent_id TEXT NOT NULL,
+                        model_id TEXT NOT NULL,
+                        runtime TEXT NOT NULL,
+                        receipt TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK(status IN ('queued','running','failed','succeeded')),
+                        next_action TEXT NOT NULL,
+                        timestamp INTEGER NOT NULL,
+                        source_evidence TEXT NOT NULL,
+                        PRIMARY KEY (project, active_issue)
+                    );
+                    INSERT INTO schema_migrations(version, applied_at_unix) VALUES (6, 1000);
+                    INSERT INTO coordination_memory(project, active_issue, active_pr, branch, agent_id,
+                        model_id, runtime, receipt, status, next_action, timestamp, source_evidence)
+                    VALUES ('agent-orchestrator', '279', '', 'dev-279', 'hermes', 'model',
+                            'orq-agent', 'receipt-279', 'running', 'correr pruebas', 1700000000, 'issue:279');
+                    "#,
+                )
+                .expect("setup v6 schema y datos");
+
+            // Ninguna de las dos tablas tiene aun las columnas nuevas.
+            let mut faltan = raw_conn
+                .prepare("SELECT name FROM pragma_table_info('coordination_memory') WHERE name IN ('handoff_id','effort')")
+                .expect("prepare pragma");
+            let mut filas = faltan.query([]).expect("query pragma");
+            assert!(
+                filas.next().expect("next").is_none(),
+                "coordination_memory no debe tener handoff_id/effort antes de migrar"
+            );
+        }
+
+        // 2. Abrir con state::open ejecuta la migracion idempotente.
+        let store = open(Some(&path)).expect("open state upgrades");
+        let status = store.status().expect("status");
+        assert_eq!(status.schema_version, LATEST_SCHEMA_VERSION);
+
+        // 3. Los registros previos se leen con los campos vacios.
+        let registros = store
+            .list_coordination(&CoordinationFilter {
+                project: Some("agent-orchestrator".to_string()),
+                ..Default::default()
+            })
+            .expect("list coordination");
+        assert_eq!(registros.len(), 1);
+        assert_eq!(registros[0].handoff_id, "");
+        assert_eq!(registros[0].effort, "");
+
+        // 4. Las columnas existen y aceptan escrituras nuevas.
+        store
+            .upsert_coordination(&CoordinationInput {
+                project: "agent-orchestrator".to_string(),
+                active_issue: "282".to_string(),
+                active_pr: "".to_string(),
+                branch: "dev-282".to_string(),
+                agent_id: "hermes".to_string(),
+                model_id: "nemotron".to_string(),
+                runtime: "orq-agent".to_string(),
+                receipt: "receipt-282".to_string(),
+                status: "succeeded".to_string(),
+                next_action: "listo".to_string(),
+                timestamp: None,
+                source_evidence: "issue:282".to_string(),
+                handoff_id: "H3".to_string(),
+                effort: "medium".to_string(),
+            })
+            .expect("upsert en base migrada");
+        let despues = store
+            .list_coordination(&CoordinationFilter {
+                active_issue: Some("282".to_string()),
+                ..Default::default()
+            })
+            .expect("list coordination");
+        assert_eq!(despues.len(), 1);
+        assert_eq!(despues[0].handoff_id, "H3");
+        assert_eq!(despues[0].effort, "medium");
     }
 }

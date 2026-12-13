@@ -3594,6 +3594,111 @@ fn coordination_cli_rejects_invalid_status() {
 }
 
 #[test]
+fn coordination_cli_set_get_incluye_handoff_id_y_effort() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db = temp_dir.path().join("state.sqlite");
+    let set_args = [
+        "coord-set",
+        "--project",
+        "agent-orchestrator",
+        "--active-issue",
+        "279",
+        "--active-pr",
+        "",
+        "--branch",
+        "dev-ca2-coord-campos",
+        "--agent-id",
+        "hermes",
+        "--model-id",
+        "nemotron",
+        "--runtime",
+        "orq-agent",
+        "--receipt",
+        "receipt-279",
+        "--status",
+        "running",
+        "--next-action",
+        "correr pruebas",
+        "--timestamp",
+        "1700000000",
+        "--source-evidence",
+        "issue:279",
+        "--handoff-id",
+        "H1",
+        "--effort",
+        "high",
+        "--db-path",
+        db.to_str().unwrap(),
+        "--format",
+        "json",
+    ];
+    Command::cargo_bin("orq-agent")
+        .unwrap()
+        .args(set_args)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"handoff_id\": \"H1\""))
+        .stdout(predicate::str::contains("\"effort\": \"high\""));
+
+    // Sin los campos nuevos: ambos quedan vacios.
+    let set_args_vacios = [
+        "coord-set",
+        "--project",
+        "agent-orchestrator",
+        "--active-issue",
+        "280",
+        "--active-pr",
+        "",
+        "--branch",
+        "dev-280",
+        "--agent-id",
+        "hermes",
+        "--model-id",
+        "nemotron",
+        "--runtime",
+        "orq-agent",
+        "--receipt",
+        "receipt-280",
+        "--status",
+        "queued",
+        "--next-action",
+        "planear",
+        "--source-evidence",
+        "handoff:2026-12-12-orq-ca2",
+        "--db-path",
+        db.to_str().unwrap(),
+        "--format",
+        "json",
+    ];
+    Command::cargo_bin("orq-agent")
+        .unwrap()
+        .args(set_args_vacios)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"handoff_id\": \"\""))
+        .stdout(predicate::str::contains("\"effort\": \"\""));
+
+    // coord-get filtra por handoff_id y devuelve ambos campos.
+    Command::cargo_bin("orq-agent")
+        .unwrap()
+        .args([
+            "coord-get",
+            "--project",
+            "agent-orchestrator",
+            "--handoff-id",
+            "H1",
+            "--db-path",
+            db.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"active_issue\": \"279\""))
+        .stdout(predicate::str::contains("\"effort\": \"high\""));
+}
+
+#[test]
 fn exec_plan_mode_emits_receipt_without_running_or_spending() {
     let runner_path = fake_runner(
         "hermes-plan-runner",
