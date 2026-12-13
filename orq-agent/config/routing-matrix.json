@@ -8,15 +8,15 @@
     {
       "task_kind": "mechanical",
       "default_agent": "hermes",
-      "default_model": "glm-5.3-flash",
-      "cheap_sufficient": "hermes/glm-5.3-flash",
+      "default_model": "hermes/nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "cheap_sufficient": "hermes/nvidia/nemotron-3.5-super-vl-120b-a12b",
       "escalate_to": "hermes/glm-5.3",
       "avoid": [
         "claude-code/claude-opus-4-1-20250805",
         "claude-code/claude-sonnet-4-5-20250929",
         "claude-code/fable"
       ],
-      "rationale": "Trabajo mecanico y repetitivo: Hermes glm-5.3-flash es el runner instalado de coste 0; Claude opus/sonnet/fable son review_only."
+      "rationale": "Trabajo mecanico y repetitivo: Hermes nemotron-3.5-super-vl-120b-a12b (proveedor NVIDIA, gratis) es el runner de coste 0 para tareas mecanicas; Claude opus/sonnet/fable son review_only."
     },
     {
       "task_kind": "documentation",
